@@ -15,4 +15,4 @@ En nivel `veryhard`: **363 s**, pasando los 12 checkpoints.
 Cada tramo con `/ctl/command` tarda entre 20 y 50 s,entonces para bajar de 300 s hay que mover el robot más rápido.
 
 - Una idea es usar `/ctl/wrench` para usar fuerza y torque y que se controle cómo acelera y frena ya que ahora no lo hace.
-- Mirar como se trabaja lo de la cámara 
+- Mirar como se trabaja lo de la cámara y que otros algoritmos se pueden usar para optimizar la ruta
