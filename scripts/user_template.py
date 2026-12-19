@@ -8,10 +8,9 @@ import threading
 import actionlib
 from platform_msgs.msg import UserLogic
 from platform_msgs.srv import StopProcessingUserNode, StopProcessingUserNodeResponse
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import WrenchStamped
 from krpc_ib2_msgs.srv import MissionStart, MissionFinished, CheckPoints
 from krpc_ib2_msgs.msg import CheckpointPassedAction, CheckpointPassedGoal
-from ib2_msgs.msg import CtlCommandAction, CtlCommandGoal, CtlCommandResult, CtlStatusType
 from ib2_msgs.msg import Navigation
 
 # Optional IF examples. Uncomment only what your program uses.
@@ -22,11 +21,23 @@ from ib2_msgs.msg import Navigation
 
 class UserTemplate:
 
+    # Parametros del vuelo con /ctl/wrench 
+    MASA = 4.5          # kg
+    INERCIA = 0.015     # kg*m^2
+    FUERZA_MAX = 0.12   # el sistema no da mas que esto
+    TORQUE_MAX = 0.003  
+    V_MAX = 0.2         # m/s, velocidad maxima de avance
+    W_MAX = 0.3         # rad/s, velocidad maxima de giro
+    A_FRENADO = 0.015   # m/s^2, con cuanta aceleracion se planea frenar
+    KP_POS = 0.8        # velocidad deseada = KP_POS * error de distancia
+    KD_VEL = 2.0        # que tan fuerte corrige la velocidad al avanzar
+    KP = 0.8            # velocidad de giro deseada = KP * error de angulo
+    KD = 2.0            # que tan fuerte corrige la velocidad de giro
+
     def __init__(self):
         rospy.init_node('krpc_user')
 
         # Action client
-        self.__command = actionlib.SimpleActionClient('/ctl/command', CtlCommandAction)
         self.__checkpoint_client = actionlib.SimpleActionClient('/event/checkpoint_passed', CheckpointPassedAction)
 
         # Service client
@@ -48,8 +59,10 @@ class UserTemplate:
         # Service server
         self.__stop_processing_server = rospy.Service('/ib2_user/stop', StopProcessingUserNode, self.__stop_processing)  # DO NOT REMOVE THIS LINE
 
+        # Publisher de fuerza y torque
+        self.__wrench_pub = rospy.Publisher('/ctl/wrench', WrenchStamped, queue_size=1)
+
         self.__started = False
-        self.__action_active = False
 
         rospy.set_param('/ib2_user/ready', True)  # DO NOT REMOVE THIS LINE
 
@@ -62,7 +75,7 @@ class UserTemplate:
         return self.__mission_finished().success
 
     def __notify_checkpoint_passed(self, checkpoint_id):
-        # Le avisa al juez que llegamos al checkpoint y espera su respuesta ->
+        # Le avisa al juez que llegamos al checkpoint y espera su respuesta.
         # Devuelve True si el juez lo acepta.
         self.__checkpoint_client.wait_for_server()
         goal = CheckpointPassedGoal()
@@ -74,69 +87,9 @@ class UserTemplate:
         self.__checkpoint_client.cancel_goal()
         return False
 
-    def __move_to_checkpoint(self, checkpoint_target):
-        # Manda el robot al checkpoint con /ctl/command (posicion + orientacion)
-        # y espera a que termine -> Si antes de que termine ya esta muy cerca,
-        # quieto y bien orientado, cancela el comando para no perder tiempo.
-        position = checkpoint_target['position']
-        quaternion = checkpoint_target['quaternion']
-
-        target = PoseStamped()
-        target.pose.position.x = position[0]
-        target.pose.position.y = position[1]
-        target.pose.position.z = position[2]
-        target.pose.orientation.x = quaternion[0]
-        target.pose.orientation.y = quaternion[1]
-        target.pose.orientation.z = quaternion[2]
-        target.pose.orientation.w = quaternion[3]
-
-        command_type = CtlStatusType(type=CtlStatusType.MOVE_TO_ABSOLUTE_TARGET)
-        goal = CtlCommandGoal(target=target, type=command_type)
-        self.__action_active = True
-        try:
-            self.__command.send_goal(goal)
-            in_zone_since = None
-            while not rospy.is_shutdown():
-                if self.__command.wait_for_result(rospy.Duration(0.05)):
-                    result = self.__command.get_result()
-                    return result.type == CtlCommandResult.TERMINATE_SUCCESS
-
-                nav = self.__get_current_pose_and_vel()
-                if nav is not None:
-                    dist = self.__distance_3d(nav['position'], position)
-                    ang = self.__quaternion_error(nav['quaternion'], quaternion)
-                    if (
-                        dist <= 0.06
-                        and ang <= math.radians(6.0)
-                        and nav['linear_speed'] <= 0.02
-                        and nav['angular_speed'] <= 0.02
-                    ):
-                        if in_zone_since is None:
-                            in_zone_since = time.time()
-                        elif time.time() - in_zone_since >= 0.15:
-                            self.__command.cancel_goal()
-                            self.__command.wait_for_result(rospy.Duration(1.0))
-                            return True
-                    else:
-                        in_zone_since = None
-
-            self.__command.cancel_goal()
-            return False
-        finally:
-            self.__action_active = False
-
-    def __arrived(self, target):
-        # Revisa si el robot quedo a menos de 8 cm y 8 grados del checkpoint.
-        nav = self.__get_current_pose_and_vel()
-        if nav is None:
-            return False
-        distance = self.__distance_3d(nav['position'], target['position'])
-        angle = self.__quaternion_error(nav['quaternion'], target['quaternion'])
-        return distance <= 0.08 and angle <= math.radians(8)
-
     def __run_user_flow(self, msg):
-        # Aca se avisa que empieza, ordena los checkpoints,
-        # va a cada uno (repite el movimiento una vez si no llego bien)
+        # Avisa que empieza, ordena los checkpoints y va a cada uno.
+        # Cuando llega, le avisa al juez. Al final avisa que termino.
         try:
             if not self.__notify_mission_start():
                 return
@@ -146,7 +99,6 @@ class UserTemplate:
 
             nav = self.__get_current_pose_and_vel()
             if nav is None:
-                rospy.logwarn('todavia no hay datos de navegacion')
                 return
 
             route = self.__sort_route_optimal(
@@ -159,23 +111,21 @@ class UserTemplate:
                 if rospy.is_shutdown():
                     return
 
-                if not self.__move_to_checkpoint(target):
-                    rospy.logwarn('fallo movimiento al cp %d', target['checkpoint_id'])
-                    return
-                self.__wait_for_robot_stop()
+                # el ultimo punto se pide mas preciso y mas quieto
+                es_ultimo = target is route[-1]
+                llego = self.__fly_to(target, 40.0 if es_ultimo else 30.0, es_ultimo)
 
-                if not self.__arrived(target):
-                    rospy.logwarn('re-correccion cp %d', target['checkpoint_id'])
-                    if not self.__move_to_checkpoint(target):
-                        return
+                # si no llego bien, lo intenta una vez mas -> si sigue mal, pasa al siguiente
+                if not llego and not self.__arrived(target):
+                    self.__fly_to(target)
                     self.__wait_for_robot_stop()
                     if not self.__arrived(target):
-                        rospy.logwarn('el robot no alcanzo el cp %d', target['checkpoint_id'])
-                        return
+                        continue
 
                 if not self.__notify_checkpoint_passed(target['checkpoint_id']):
-                    rospy.logwarn('fallo validacion del cp %d', target['checkpoint_id'])
-                    return
+                    self.__wait_for_robot_stop()
+                    if not self.__notify_checkpoint_passed(target['checkpoint_id']):
+                        return
 
             if not rospy.is_shutdown():
                 self.__notify_mission_finished()
@@ -218,11 +168,128 @@ class UserTemplate:
     #     rospy.loginfo('camera image: width=%d height=%d encoding=%s',
     #                   data.width, data.height, data.encoding)
 
+    def __send_wrench(self, force, torque, seconds):
+        # Publica fuerza y torque 20 veces por segundo.
+        msg = WrenchStamped()
+        msg.wrench.force.x, msg.wrench.force.y, msg.wrench.force.z = force
+        msg.wrench.torque.x, msg.wrench.torque.y, msg.wrench.torque.z = torque
+        rate = rospy.Rate(20)
+        end = rospy.get_time() + seconds
+        while rospy.get_time() < end and not rospy.is_shutdown():
+            msg.header.stamp = rospy.Time.now()
+            self.__wrench_pub.publish(msg)
+            rate.sleep()
+
+    def __quat_mult(self, a, b):
+        return [a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+                a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+                a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+                a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]]
+
+    def __quat_conj(self, q):
+        return [-q[0], -q[1], -q[2], q[3]]
+
+    def __fly_to(self, target, timeout=30.0, estricto=False):
+        # Avanza y gira a la vez con /ctl/wrench, corrigiendo con lo que mide
+        # Frena a tiempo para no pasarse del punto. Devuelve True si llega
+        # (cerca, bien orientado y casi quieto). Con estricto=True pide llegar
+        # mas preciso y mas quieto, para que no se mueva mientras se mide
+        p_target = target['position']
+        q_target = target['quaternion']
+        rate = rospy.Rate(20)
+        msg = WrenchStamped()
+        nav = self.__get_current_pose_and_vel()
+        prev_p, prev_q = nav['position'], nav['quaternion']
+        prev_t = rospy.get_time()
+        start = prev_t
+        first_error = self.__distance_3d(prev_p, p_target)
+        error = first_error
+        angle = 0.0
+        v_norm = w_norm = 1.0
+        v = [0.0, 0.0, 0.0]
+        calm_since = None
+        arrived = False
+        while not rospy.is_shutdown() and rospy.get_time() - start < timeout:
+            rate.sleep()
+            nav = self.__get_current_pose_and_vel()
+            now = rospy.get_time()
+            dt = now - prev_t
+            if dt <= 0:
+                continue
+            p, q = nav['position'], nav['quaternion']
+
+            # velocidad lineal y velocidad angular en el marco del robot
+            v = [0.6 * old + 0.4 * (a - b) / dt for old, a, b in zip(v, p, prev_p)]
+            d = self.__quat_mult(self.__quat_conj(prev_q), q)
+            if d[3] < 0:
+                d = [-c for c in d]
+            w = [2.0 * c / dt for c in d[:3]]
+            prev_p, prev_q, prev_t = p, q, now
+
+            # avance -> fuerza en el marco del ISS y luego en el marco del robot
+            e = [t - a for t, a in zip(p_target, p)]
+            error = math.sqrt(sum(c * c for c in e))
+            if error > first_error * 1.5 + 0.2:
+                break
+            velocidad = min(self.V_MAX, math.sqrt(2.0 * self.A_FRENADO * error), self.KP_POS * error)
+            v_des = [c / error * velocidad for c in e] if error > 1e-6 else [0.0, 0.0, 0.0]
+            force = [self.MASA * self.KD_VEL * (a - b) for a, b in zip(v_des, v)]
+            f_norm = math.sqrt(sum(c * c for c in force))
+            if f_norm > self.FUERZA_MAX:
+                force = [c * self.FUERZA_MAX / f_norm for c in force]
+            f_robot = self.__quat_mult(self.__quat_mult(self.__quat_conj(q), force + [0.0]), q)[:3]
+
+            # giro -> torque en el marco del robot
+            err = self.__quat_mult(self.__quat_conj(q), q_target)
+            if err[3] < 0:
+                err = [-c for c in err]
+            angle = 2.0 * math.acos(min(1.0, err[3]))
+            s_half = math.sqrt(err[0] ** 2 + err[1] ** 2 + err[2] ** 2)
+            e_rot = [0.0, 0.0, 0.0] if s_half < 1e-9 else [c / s_half * angle for c in err[:3]]
+            w_des = [self.KP * c for c in e_rot]
+            m = math.sqrt(sum(c * c for c in w_des))
+            if m > self.W_MAX:
+                w_des = [c * self.W_MAX / m for c in w_des]
+            torque = [self.INERCIA * self.KD * (a - b) for a, b in zip(w_des, w)]
+            t_norm = math.sqrt(sum(c * c for c in torque))
+            if t_norm > self.TORQUE_MAX:
+                torque = [c * self.TORQUE_MAX / t_norm for c in torque]
+
+            msg.header.stamp = rospy.Time.now()
+            msg.wrench.force.x, msg.wrench.force.y, msg.wrench.force.z = f_robot
+            msg.wrench.torque.x, msg.wrench.torque.y, msg.wrench.torque.z = torque
+            self.__wrench_pub.publish(msg)
+
+            # llegada -> distancia, angulo, velocidad lineal y velocidad angular
+            v_norm = math.sqrt(sum(c * c for c in v))
+            w_norm = math.sqrt(sum(c * c for c in w))
+            lim_e, lim_a, lim_v, lim_w = (0.03, 0.03, 0.015, 0.015) if estricto else (0.05, 0.07, 0.03, 0.03)
+            if error < lim_e and angle < lim_a and v_norm < lim_v and w_norm < lim_w:
+                if calm_since is None:
+                    calm_since = now
+                elif now - calm_since >= (0.5 if estricto else 0.2):
+                    arrived = True
+                    break
+            else:
+                calm_since = None
+
+        # si no logra llegar estricto -> vale llegar con el criterio normal
+        if estricto and not arrived:
+            arrived = error < 0.05 and angle < 0.05 and v_norm < 0.03 and w_norm < 0.03
+        self.__send_wrench((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.5)
+        return arrived
+
+    def __arrived(self, target):
+        # Revisa si el robot quedo a menos de 8 cm y 8 grados del checkpoint
+        nav = self.__get_current_pose_and_vel()
+        if nav is None:
+            return False
+        distance = self.__distance_3d(nav['position'], target['position'])
+        angle = self.__quaternion_error(nav['quaternion'], target['quaternion'])
+        return distance <= 0.08 and angle <= math.radians(8)
+
     def __stop_processing(self, request):
-        # Cuando el sistema pide parar, cancela el movimiento en curso y responde.
         try:
-            if self.__action_active:
-                self.__command.cancel_goal()
             return StopProcessingUserNodeResponse(result=StopProcessingUserNodeResponse.SUCCESS)
         except Exception as exc:
             rospy.logerr('stop processing failed: %s', exc)
@@ -350,7 +417,7 @@ class UserTemplate:
         return [checkpoints[i] for i in order]
 
     def __wait_for_robot_stop(self, lin_thr=0.02, ang_thr=0.02, stable_time=0.2, timeout=15.0):
-        # Espera a que el robot se quede quieto (velocidades bajas durante un momento)
+        # Espera a que el robot se quede quieto -> velocidades bajas durante un momento
         start = time.time()
         stable_since = None
         while not rospy.is_shutdown() and time.time() - start < timeout:
